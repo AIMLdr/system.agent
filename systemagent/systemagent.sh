@@ -1,86 +1,141 @@
-#!/bin/bash
-# /home/aion/systemagent.sh
-# AION System Agent (Bash Version) - Monitoring & Alerting Script
-# Version: 1.4.0 (Includes Port Status Check)
-# NOTE: This is an alternative implementation. systemagent.py (v1.7.0+) is recommended.
-# Run as: aion user within the AION chroot environment
+#!/usr/bin/env bash
+# systemagent.sh: the small shell version of system.agent. It watches and mails; its one repair is restarting a service.
+# The Python version does more: see ../README.md
+#
+#   systemagent.sh --once              check once and exit: 0 fine, 1 something is wrong
+#   systemagent.sh                     keep watching
+#   systemagent.sh --config FILE       settings as KEY=value lines; by default /opt/aion/config/system_agent.conf
+set -uo pipefail
 
-# --- Strict Mode & Error Handling ---
-set -euo pipefail
+readonly VERSION="0.0.3"
 
-# --- Configuration File Path ---
-readonly CONFIG_FILE="/opt/aion/config/system_agent.conf" # INI Style for Bash version
-readonly SCRIPT_NAME=$(basename "$0")
-readonly SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
+# --- Settings: only these names may be set in the file ---
+declare -A CONF=(
+    [MONITOR_INTERVAL]=60            [LOG_FILE]=""                  [ALERT_COOLDOWN]=3600
+    [CPU_ALERT_THRESHOLD]=90         [MEM_ALERT_THRESHOLD]=90       [DISK_ALERT_THRESHOLD]=85
+    [DISK_FILESYSTEM]="/"
+    [NETWORK_CHECK_ENABLED]=true     [NETWORK_CHECK_HOST]="1.1.1.1"
+    [SERVICE_NAME_TO_CHECK]=""       # for example ollama.service; empty: not checked
+    [PORT_TO_CHECK]=""               # for example 11434; empty: not checked
+    [PORT_EXPECTED_LISTEN_IP]="127.0.0.1"
+    [EMAIL_ALERTS_ENABLED]=false     [EMAIL_RECIPIENT]=""
+    [SELF_HEAL_ENABLED]=false        # restart SERVICE_NAME_TO_CHECK when it is not running
+)
+declare -A LAST_ALERT=()
+CONFIG_FILE="/opt/aion/config/system_agent.conf"
+ONCE=false
+PROBLEMS=0
 
-# --- Default Configuration ---
-DEFAULT_MONITOR_INTERVAL=60; DEFAULT_AION_AGENT_LOG_FILE="/opt/aion/logs/system_agent.sh.log"; DEFAULT_CPU_ALERT_THRESHOLD=90; DEFAULT_MEM_ALERT_THRESHOLD=90; DEFAULT_DISK_ALERT_THRESHOLD=85; DEFAULT_DISK_FILESYSTEM="/"; DEFAULT_NETWORK_CHECK_HOST="1.1.1.1"; DEFAULT_NETWORK_CHECK_ENABLED=true; DEFAULT_PROCESS_SERVICE_CHECK_ENABLED=true; DEFAULT_PROCESS_NAME_TO_CHECK="ollama"; DEFAULT_SERVICE_NAME_TO_CHECK="ollama-chroot.service"; DEFAULT_EXPECTED_SERVICE_STATE="active"; DEFAULT_PORT_CHECK_ENABLED=true; DEFAULT_PORT_TO_CHECK=11434; DEFAULT_PORT_EXPECTED_STATE="listening"; DEFAULT_PORT_EXPECTED_LISTEN_IP="127.0.0.1"; DEFAULT_EMAIL_ALERTS_ENABLED=true; DEFAULT_EMAIL_RECIPIENT="aion@pythai.net"; DEFAULT_EMAIL_SUBJECT_PREFIX="[AION Agent Bash Alert]"; DEFAULT_ALERT_COOLDOWN=3600; DEFAULT_SELF_HEAL_ENABLED=false; DEFAULT_SELF_HEAL_SERVICE_TO_RESTART="ollama-chroot.service"
-
-# --- Global Variables ---
-MONITOR_INTERVAL=""; AION_AGENT_LOG_FILE=""; CPU_ALERT_THRESHOLD=""; MEM_ALERT_THRESHOLD=""; DISK_ALERT_THRESHOLD=""; DISK_FILESYSTEM=""; NETWORK_CHECK_HOST=""; NETWORK_CHECK_ENABLED=""; PROCESS_SERVICE_CHECK_ENABLED=""; PROCESS_NAME_TO_CHECK=""; SERVICE_NAME_TO_CHECK=""; EXPECTED_SERVICE_STATE=""; PORT_CHECK_ENABLED=""; PORT_TO_CHECK=""; PORT_EXPECTED_STATE=""; PORT_EXPECTED_LISTEN_IP=""; EMAIL_ALERTS_ENABLED=""; EMAIL_RECIPIENT=""; EMAIL_SUBJECT_PREFIX=""; ALERT_COOLDOWN=""; SELF_HEAL_ENABLED=""; SELF_HEAL_SERVICE_TO_RESTART=""
-declare -A LAST_ALERT_TIME
-
-# --- Logging Function ---
-log_msg() { local m="$1"; local l="${2:-INFO}"; local f="${AION_AGENT_LOG_FILE:-/tmp/system_agent_sh_early.log}"; local t; t=$(date --iso-8601=seconds); local d; d=$(dirname "$f"); if [[ ! -d "$d" ]]; then mkdir -p "$d" || { echo "$t - CRITICAL - Cannot create log dir: $d" >&2; f="/tmp/${SCRIPT_NAME}.fallback.log"; echo "$t - CRITICAL - Fallback log: $f" >&2; }; fi; echo "$t - $l - $m" >> "$f" || { echo "$t - ERROR - Failed write log: $f" >&2; }; if [[ "$l" == "ERROR" || "$l" == "CRITICAL" ]]; then echo "$t - $l - $m" >&2; fi; }
-
-# --- Configuration Loading (Simplified INI style) ---
-load_config() {
-    log_msg "Loading config $CONFIG_FILE (INI style)..."
-    # Set all defaults first (long line, unavoidable in bash for this style)
-    MONITOR_INTERVAL="$DEFAULT_MONITOR_INTERVAL"; AION_AGENT_LOG_FILE="$DEFAULT_AION_AGENT_LOG_FILE"; CPU_ALERT_THRESHOLD="$DEFAULT_CPU_ALERT_THRESHOLD"; MEM_ALERT_THRESHOLD="$DEFAULT_MEM_ALERT_THRESHOLD"; DISK_ALERT_THRESHOLD="$DEFAULT_DISK_ALERT_THRESHOLD"; DISK_FILESYSTEM="$DEFAULT_DISK_FILESYSTEM"; NETWORK_CHECK_HOST="$DEFAULT_NETWORK_CHECK_HOST"; NETWORK_CHECK_ENABLED="$DEFAULT_NETWORK_CHECK_ENABLED"; PROCESS_SERVICE_CHECK_ENABLED="$DEFAULT_PROCESS_SERVICE_CHECK_ENABLED"; PROCESS_NAME_TO_CHECK="$DEFAULT_PROCESS_NAME_TO_CHECK"; SERVICE_NAME_TO_CHECK="$DEFAULT_SERVICE_NAME_TO_CHECK"; EXPECTED_SERVICE_STATE="$DEFAULT_EXPECTED_SERVICE_STATE"; PORT_CHECK_ENABLED="$DEFAULT_PORT_CHECK_ENABLED"; PORT_TO_CHECK="$DEFAULT_PORT_TO_CHECK"; PORT_EXPECTED_STATE="$DEFAULT_PORT_EXPECTED_STATE"; PORT_EXPECTED_LISTEN_IP="$DEFAULT_PORT_EXPECTED_LISTEN_IP"; EMAIL_ALERTS_ENABLED="$DEFAULT_EMAIL_ALERTS_ENABLED"; EMAIL_RECIPIENT="$DEFAULT_EMAIL_RECIPIENT"; EMAIL_SUBJECT_PREFIX="$DEFAULT_EMAIL_SUBJECT_PREFIX"; ALERT_COOLDOWN="$DEFAULT_ALERT_COOLDOWN"; SELF_HEAL_ENABLED="$DEFAULT_SELF_HEAL_ENABLED"; SELF_HEAL_SERVICE_TO_RESTART="$DEFAULT_SELF_HEAL_SERVICE_TO_RESTART"
-
-    if [[ -f "$CONFIG_FILE" && -r "$CONFIG_FILE" ]]; then
-        log_msg "Reading $CONFIG_FILE...";
-        # Simple INI parsing (handles VAR=value, ignores comments/blanks)
-        while IFS='=' read -r key value || [[ -n "$key" ]]; do
-            key=$(echo "$key" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//') # Trim whitespace
-            [[ -z "$key" || "$key" =~ ^# || "$key" =~ ^; ]] && continue # Skip blanks/comments
-            value=$(echo "$value" | sed 's/^[[:space:]"]*//;s/[[:space:]"]*$//') # Trim whitespace/quotes
-            # Use eval carefully to assign variables dynamically (ensure keys are safe)
-            if [[ "$key" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then # Basic check for valid var name
-                eval "$key=\"\$value\"" # Assign value to variable named by key
-            else log_msg "Skipping potentially unsafe key in config: $key" "WARN"; fi
-        done < "$CONFIG_FILE"
-        log_msg "Config loaded."
-    else
-        log_msg "Config $CONFIG_FILE not found/readable. Using defaults." "WARN"; AION_AGENT_LOG_FILE="$DEFAULT_AION_AGENT_LOG_FILE"; mkdir -p "$(dirname "$AION_AGENT_LOG_FILE")" || log_msg "Cannot create default log dir" "CRITICAL"
-    fi
-    log_msg "Effective config summary..." "INFO" # Log summary as in Python version
-    log_msg "Log:$AION_AGENT_LOG_FILE Int:$MONITOR_INTERVAL Limits(CPU/Mem/Disk):$CPU_ALERT_THRESHOLD/$MEM_ALERT_THRESHOLD/$DISK_ALERT_THRESHOLD($DISK_FILESYSTEM)" "INFO"
-    log_msg "Checks(Net/ProcSvc/Port):$NETWORK_CHECK_ENABLED/$PROCESS_SERVICE_CHECK_ENABLED/$PORT_CHECK_ENABLED" "INFO"
-    log_msg "PortDetail(Port/ExpState/ExpIP):$PORT_TO_CHECK/$PORT_EXPECTED_STATE/$PORT_EXPECTED_LISTEN_IP" "INFO"
-    log_msg "Alerts:$EMAIL_ALERTS_ENABLED($EMAIL_RECIPIENT Cool:$ALERT_COOLDOWN) Heal:$SELF_HEAL_ENABLED($SELF_HEAL_SERVICE_TO_RESTART)" "INFO"
+log() {
+    local line
+    line="$(date --iso-8601=seconds) $1 $2"
+    echo "$line" >&2
+    [[ -z "${CONF[LOG_FILE]}" ]] || echo "$line" >> "${CONF[LOG_FILE]}" 2>/dev/null || true
 }
 
-# --- Alerting Function ---
-send_alert() { local k="$1"; local s="$2"; local b="$3"; local ct; ct=$(date +%s); local lt=${LAST_ALERT_TIME[$k]:-0}; if [[ "$EMAIL_ALERTS_ENABLED"!="true" ]]; then log_msg "Email disabled. Skip: $s" "INFO"; return; fi; if (( ct < lt + ALERT_COOLDOWN )); then log_msg "Cooldown active [$k]. Skip: $s" "INFO"; return; fi; log_msg "Alert [$k]: $s" "WARN"; local fs="${EMAIL_SUBJECT_PREFIX} ${s}"; local hn; hn=$(hostname -f); local fb="Alert from AION Agent (Bash) on ${hn}: $b Time: $(date --iso-8601=seconds)"; if command -v mail &> /dev/null; then echo "$fb" | mail -s "$fs" "$EMAIL_RECIPIENT"; log_msg "Alert email sent ($EMAIL_RECIPIENT)." "INFO"; LAST_ALERT_TIME[$k]=$ct; else log_msg "Cannot send email: 'mail' cmd missing." "ERROR"; fi; }
+trim() { local s="$1"; s="${s#"${s%%[![:space:]]*}"}"; printf '%s' "${s%"${s##*[![:space:]]}"}"; }
 
-# --- Check Functions ---
-# ... (check_cpu, check_memory, check_disk, check_network, check_process_service, check_port_status from v1.4.0 Bash script) ...
-check_cpu() { log_msg "CPU..." "INFO"; local cpu; if ! command -v mpstat &> /dev/null; then log_msg "mpstat missing." "ERROR"; return; fi; cpu=$(mpstat 1 1 | awk '/Average:/ {print 100 - $NF}' | cut -d. -f1); if [[ -z "$cpu" ]]; then log_msg "Failed parse mpstat." "ERROR"; return; fi; log_msg "CPU:$cpu%" "INFO"; if (( cpu > CPU_ALERT_THRESHOLD )); then send_alert "CPU_HIGH" "High CPU" "CPU ${cpu}% > ${CPU_ALERT_THRESHOLD}%."; fi; }
-check_memory() { log_msg "Memory..." "INFO"; local mi mu mt ma mp; if ! mi=$(free -m); then log_msg "Failed 'free'." "ERROR"; return; fi; mt=$(echo "$mi" | awk '/^Mem:/ {print $2}'); ma=$(echo "$mi" | awk '/^Mem:/ {print $7}'); if [[ -z "$mt" || -z "$ma" ]]; then log_msg "Failed parse free." "ERROR"; return; fi; mu=$(( mt - ma )); mp=$(echo "scale=2; ($mu / $mt) * 100" | bc | cut -d. -f1); if [[ -z "$mp" ]]; then log_msg "Failed calc mem %." "ERROR"; return; fi; log_msg "Mem:$mp% ($mu MB used)" "INFO"; if (( mp > MEM_ALERT_THRESHOLD )); then send_alert "MEM_HIGH" "High Memory" "Memory ${mp}% > ${MEM_ALERT_THRESHOLD}%."; fi; }
-check_disk() { log_msg "Disk $DISK_FILESYSTEM..." "INFO"; local du di; if ! di=$(df -Pkh "$DISK_FILESYSTEM" 2>/dev/null | awk 'NR==2'); then log_msg "FS $DISK_FILESYSTEM err/miss." "ERROR"; return; fi; du=$(echo "$di" | awk '{print $5}' | sed 's/%//'); if [[ -z "$du" ]]; then log_msg "Failed parse disk $DISK_FILESYSTEM." "ERROR"; return; fi; log_msg "Disk $DISK_FILESYSTEM:$du%" "INFO"; if (( du > DISK_ALERT_THRESHOLD )); then send_alert "DISK_HIGH_${DISK_FILESYSTEM//\//_}" "High Disk $DISK_FILESYSTEM" "Disk ${du}% > ${DISK_ALERT_THRESHOLD}%."; fi; }
-check_network() { if [[ "$NETWORK_CHECK_ENABLED"!="true" ]]; then log_msg "NetPing disabled." "INFO"; return; fi; log_msg "NetPing $NETWORK_CHECK_HOST..." "INFO"; if ping -c 1 -W 5 "$NETWORK_CHECK_HOST" &> /dev/null; then log_msg "NetPing OK." "INFO"; else log_msg "NetPing FAILED $NETWORK_CHECK_HOST." "WARN"; send_alert "NET_DOWN" "Network Issue" "Ping failed: ${NETWORK_CHECK_HOST}."; fi; }
-check_process_service() { if [[ "$PROCESS_SERVICE_CHECK_ENABLED" != "true" ]]; then log_msg "Proc/Svc check disabled." "INFO"; return; fi; if [[ -z "$PROCESS_NAME_TO_CHECK" || -z "$SERVICE_NAME_TO_CHECK" ]]; then log_msg "Proc/Svc check config incomplete." "WARN"; return; fi; log_msg "Proc/Svc: $PROCESS_NAME_TO_CHECK/$SERVICE_NAME_TO_CHECK (Exp:$EXPECTED_SERVICE_STATE)..." "INFO"; local pr=false; local sa=false; local s_state="unknown"; if pgrep -f "$PROCESS_NAME_TO_CHECK" &>/dev/null; then pr=true; fi; if sudo --non-interactive /bin/systemctl is-active "$SERVICE_NAME_TO_CHECK" &>/dev/null; then sa=true; s_state="active"; else s_state=$(sudo --non-interactive /bin/systemctl is-active "$SERVICE_NAME_TO_CHECK" 2>/dev/null || echo "inactive"); fi; log_msg "Proc: $([[ "$pr" == true ]] && echo Run || echo Stop). Svc: $s_state." "INFO"; local ok=false; if [[ "$EXPECTED_SERVICE_STATE" == "active" && "$sa" == true && "$pr" == true ]]; then ok=true; elif [[ "$EXPECTED_SERVICE_STATE" == "inactive" && "$sa" == false && "$pr" == false ]]; then ok=true; fi; if $ok; then log_msg "Proc/Svc state OK." "INFO"; else log_msg "Proc/Svc state MISMATCH (Exp:$EXPECTED_SERVICE_STATE)." "WARN"; send_alert "PROC_SVC_STATE_${SERVICE_NAME_TO_CHECK}" "Proc/Svc State Mismatch: $SERVICE_NAME_TO_CHECK" "State mismatch. Exp:$EXPECTED_SERVICE_STATE, Proc:$pr, Svc:$s_state."; if [[ "$EXPECTED_SERVICE_STATE" == "active" ]]; then attempt_self_heal; fi; fi; }
-check_port_status() { if [[ "$PORT_CHECK_ENABLED" != "true" ]]; then log_msg "Port check disabled." "INFO"; return; fi; log_msg "Port $PORT_TO_CHECK (ExpState:$PORT_EXPECTED_STATE, ExpIP:$PORT_EXPECTED_LISTEN_IP)..." "INFO"; local listening=false; local listen_ip=""; local ss_out; if ss_out=$(ss -tlpn "sport == :$PORT_TO_CHECK" 2>/dev/null); then if [[ -n "$ss_out" ]]; then listening=true; listen_ip=$(echo "$ss_out" | awk 'NR==2 {print $4}' | sed -e 's/:[0-9]*$//' -e 's/^\[\(.*\)\]$/\1/' -e 's/^::1$/127.0.0.1/' -e 's/^::$/0.0.0.0/'); fi; else log_msg "'ss' cmd failed for port $PORT_TO_CHECK." "ERROR"; return; fi; if $listening; then log_msg "Port $PORT_TO_CHECK LISTENING on '$listen_ip'." "INFO"; if [[ "$PORT_EXPECTED_STATE" == "clear" ]]; then log_msg "Port $PORT_TO_CHECK unexpected LISTEN." "WARN"; send_alert "PORT_UNEXPECTED_LISTEN_${PORT_TO_CHECK}" "Port Unexpectedly Listening: $PORT_TO_CHECK" "Port $PORT_TO_CHECK listening ($listen_ip), expected clear."; elif [[ "$PORT_EXPECTED_LISTEN_IP" != "any" && "$listen_ip" != "$PORT_EXPECTED_LISTEN_IP" ]]; then log_msg "Port $PORT_TO_CHECK WRONG IP '$listen_ip' (exp '$PORT_EXPECTED_LISTEN_IP')." "WARN"; send_alert "PORT_WRONG_IP_${PORT_TO_CHECK}" "Port Wrong IP: $PORT_TO_CHECK" "Port $PORT_TO_CHECK listening $listen_ip, expected $PORT_EXPECTED_LISTEN_IP. Check host UFW/service bind."; else log_msg "Port $PORT_TO_CHECK listen state OK." "INFO"; fi; else log_msg "Port $PORT_TO_CHECK CLEAR." "INFO"; if [[ "$PORT_EXPECTED_STATE" == "listening" ]]; then log_msg "Port $PORT_TO_CHECK unexpected CLEAR." "WARN"; send_alert "PORT_UNEXPECTED_CLEAR_${PORT_TO_CHECK}" "Port Unexpectedly Clear: $PORT_TO_CHECK" "Port $PORT_TO_CHECK not listening, expected listening ($PORT_EXPECTED_LISTEN_IP)."; fi; fi; }
-custom_checks() { log_msg "Custom checks (placeholder)..." "INFO"; }
+load_config() {
+    [[ -r "$CONFIG_FILE" ]] || { log INFO "no settings at $CONFIG_FILE: using the defaults"; return; }
+    local key value
+    while IFS='=' read -r key value || [[ -n "$key" ]]; do
+        key=$(trim "$key"); value=$(trim "$value")
+        [[ -z "$key" || "$key" == '#'* || "$key" == ';'* ]] && continue
+        value="${value#\"}"; value="${value%\"}"
+        if [[ ! "$key" =~ ^[A-Z_]+$ || -z "${CONF[$key]+known}" ]]; then
+            log WARNING "unknown setting '$key', ignored"
+        elif [[ "${CONF[$key]}" =~ ^[0-9]+$ && ! "$value" =~ ^[0-9]{1,6}$ ]]; then
+            log WARNING "$key should be a whole number; using ${CONF[$key]}"
+        else
+            CONF[$key]="$value"
+        fi
+    done < "$CONFIG_FILE"
+    (( 10#${CONF[MONITOR_INTERVAL]} >= 10 )) || CONF[MONITOR_INTERVAL]=10
+}
 
-# --- Self Healing Function ---
-attempt_self_heal() { if [[ "$SELF_HEAL_ENABLED"!="true" ]]; then return; fi; if [[ -z "$SELF_HEAL_SERVICE_TO_RESTART" ]]; then log_msg "SELF_HEAL_SERVICE_TO_RESTART empty." "ERROR"; return; fi; log_msg "Attempt self-heal via service '$SELF_HEAL_SERVICE_TO_RESTART' due to check failure." "WARN"; # Requires sudo configured externally for aion user
-    if sudo --non-interactive /bin/systemctl restart "$SELF_HEAL_SERVICE_TO_RESTART"; then log_msg "OK: sudo systemctl restart $SELF_HEAL_SERVICE_TO_RESTART." "INFO"; send_alert "SELF_HEAL_ATTEMPT" "Self-Heal Attempted" "Restarted ${SELF_HEAL_SERVICE_TO_RESTART}."; sleep 5; else log_msg "FAIL: sudo systemctl restart $SELF_HEAL_SERVICE_TO_RESTART. Check sudoers." "ERROR"; send_alert "SELF_HEAL_FAIL" "Self-Heal FAILED" "Failed restart ${SELF_HEAL_SERVICE_TO_RESTART}."; fi; }
+# problem KEY TEXT: log it, and mail it at most once per cooldown
+problem() {
+    local now
+    now=$(date +%s)
+    PROBLEMS=$((PROBLEMS + 1))
+    log WARNING "$2"
+    [[ "${CONF[EMAIL_ALERTS_ENABLED]}" == "true" && -n "${CONF[EMAIL_RECIPIENT]}" ]] || return 0
+    (( now - ${LAST_ALERT[$1]:-0} >= 10#${CONF[ALERT_COOLDOWN]} )) || return 0
+    if echo "$2" | mail -s "[system.agent] $(hostname): $1" -- "${CONF[EMAIL_RECIPIENT]}"; then
+        LAST_ALERT[$1]=$now
+    else
+        log ERROR "the alert could not be sent: is 'mail' installed?"
+    fi
+}
 
-# --- Dependency Check ---
-check_dependencies() { log_msg "Checking deps..."; local missing=0; local cmds=("bc" "awk" "grep" "sed" "date" "ping" "df" "free" "mpstat" "pgrep" "hostname" "dirname" "readlink" "cut" "ss"); if [[ "$EMAIL_ALERTS_ENABLED"=="true" ]]; then cmds+=("mail"); fi; if [[ "$SELF_HEAL_ENABLED"=="true" || "$PROCESS_SERVICE_CHECK_ENABLED" == "true" ]]; then cmds+=("sudo" "systemctl"); fi; for cmd in "${cmds[@]}"; do if ! command -v "$cmd" &> /dev/null; then log_msg "Essential cmd '$cmd' missing." "CRITICAL"; missing=$((missing+1)); fi; done; if ! command -v mpstat &>/dev/null; then log_msg "'mpstat'(sysstat) needed." "WARN"; fi; if (( missing > 0 )); then log_msg "Exiting: missing deps." "CRITICAL"; exit 1; fi; log_msg "Deps OK." "INFO"; }
+check_cpu() {
+    local a b use
+    cpu_ticks() { awk '/^cpu /{print $2+$3+$4+$7+$8+$9, $2+$3+$4+$5+$6+$7+$8+$9}' /proc/stat; }
+    a=$(cpu_ticks); sleep 1; b=$(cpu_ticks)
+    use=$(awk -v a="$a" -v b="$b" 'BEGIN{split(a,x," ");split(b,y," ");d=y[2]-x[2];printf "%d", d>0 ? 100*(y[1]-x[1])/d : 0}')
+    log INFO "processor $use%"
+    (( use <= 10#${CONF[CPU_ALERT_THRESHOLD]} )) || problem cpu "processor at $use%, above ${CONF[CPU_ALERT_THRESHOLD]}%"
+}
 
-# --- Cleanup ---
-cleanup() { log_msg "Signal received. Cleanup..." "INFO"; log_msg "AION System Agent (Bash) stopped." "INFO"; exit 0; }
+check_memory() {
+    local use
+    use=$(awk '/^MemTotal/{t=$2}/^MemAvailable/{a=$2}END{printf "%d", 100*(t-a)/t}' /proc/meminfo)
+    log INFO "memory $use%"
+    (( use <= 10#${CONF[MEM_ALERT_THRESHOLD]} )) || problem memory "memory at $use%, above ${CONF[MEM_ALERT_THRESHOLD]}%"
+}
 
-# --- Main Loop ---
-monitor_loop() { log_msg "Starting AION System Agent (Bash) monitoring loop (PID: $$)..."; while true; do log_msg "-- Checks cycle --"; ( check_cpu ); ( check_memory ); ( check_disk ); ( check_network ); ( check_process_service ); ( check_port_status ); ( custom_checks ); log_msg "-- Cycle done. Sleep $MONITOR_INTERVAL s..."; sleep "$MONITOR_INTERVAL"; done; }
+check_disk() {
+    local use
+    use=$(df -P -- "${CONF[DISK_FILESYSTEM]}" 2>/dev/null | awk 'NR==2{sub("%","",$5);print $5}')
+    [[ "$use" =~ ^[0-9]+$ ]] || { problem disk "disk ${CONF[DISK_FILESYSTEM]} could not be read"; return; }
+    log INFO "disk ${CONF[DISK_FILESYSTEM]} $use%"
+    (( use <= 10#${CONF[DISK_ALERT_THRESHOLD]} )) || problem disk "disk ${CONF[DISK_FILESYSTEM]} at $use%, above ${CONF[DISK_ALERT_THRESHOLD]}%"
+}
 
-# --- Entry Point ---
-main() { trap cleanup SIGTERM SIGINT SIGHUP; log_msg "AION System Agent Script (Bash v1.4.0) Initializing..."; local req_user="aion"; if [[ "$(whoami)" != "$req_user" ]]; then log_msg "WARN: Should run as '$req_user', is '$(whoami)'." "WARN"; fi; load_config; check_dependencies; monitor_loop; }
+check_network() {
+    [[ "${CONF[NETWORK_CHECK_ENABLED]}" == "true" ]] || return 0
+    ping -c 1 -W 5 -- "${CONF[NETWORK_CHECK_HOST]}" > /dev/null 2>&1 || problem network "no answer from ${CONF[NETWORK_CHECK_HOST]}"
+}
 
-# --- Execute ---
-main "$@"
-exit 0
+check_service() {
+    local name="${CONF[SERVICE_NAME_TO_CHECK]}"
+    [[ -n "$name" ]] || return 0
+    systemctl is-active --quiet -- "$name" && { log INFO "$name is running"; return 0; }
+    problem service "$name is not running"
+    [[ "${CONF[SELF_HEAL_ENABLED]}" == "true" ]] || return 0
+    if sudo -n systemctl restart -- "$name"; then log WARNING "restarted $name"; else log ERROR "could not restart $name: see docs/SAFETY.md for the sudo rule"; fi
+}
+
+check_port() {
+    local port="${CONF[PORT_TO_CHECK]}" want="${CONF[PORT_EXPECTED_LISTEN_IP]}" where
+    [[ "$port" =~ ^[0-9]+$ ]] || return 0
+    where=$(ss -Htln "sport = :$port" 2>/dev/null | awk '{sub(/:[0-9]+$/,"",$4);gsub(/[][]/,"",$4);print $4}' | sort -u | paste -sd' ')
+    if [[ -z "$where" ]]; then
+        problem port "nothing is listening on port $port"
+    elif [[ "$want" != "any" && "$where" != "$want" ]]; then
+        problem port "port $port is open on $where, expected only $want"
+    else
+        log INFO "port $port is open on $where"
+    fi
+}
+
+while (( $# )); do
+    case "$1" in
+        --once) ONCE=true ;;
+        --config) CONFIG_FILE="${2:?--config needs a file}"; shift ;;
+        --version) echo "systemagent.sh $VERSION"; exit 0 ;;
+        -h|--help) sed -n '2,8s/^# \{0,1\}//p' "$0"; exit 0 ;;
+        *) echo "unknown option: $1 (try --help)" >&2; exit 2 ;;
+    esac
+    shift
+done
+
+load_config
+trap 'log INFO "stopped"; exit 0' TERM INT HUP
+log INFO "systemagent.sh $VERSION as $(id -un)"
+while true; do
+    PROBLEMS=0
+    check_cpu; check_memory; check_disk; check_network; check_service; check_port
+    if $ONCE; then (( PROBLEMS == 0 )); exit; fi
+    sleep "$((10#${CONF[MONITOR_INTERVAL]}))" & wait $!
+done

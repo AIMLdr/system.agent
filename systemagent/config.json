@@ -1,0 +1,15 @@
+{
+    "monitor_interval": 60,
+    "cpu_threshold": 85.0,
+    "memory_threshold": 90.0,
+    "disk_threshold": 85.0,
+
+    "email_alerts_enabled": false,
+    "email_recipient": "",
+
+    "ollama_enabled": false,
+    "ollama_model": "",
+
+    "self_healing_enabled": false,
+    "self_heal_dry_run": true
+}
