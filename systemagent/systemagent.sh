@@ -72,7 +72,7 @@ check_cpu() {
     local a b use
     cpu_ticks() { awk '/^cpu /{print $2+$3+$4+$7+$8+$9, $2+$3+$4+$5+$6+$7+$8+$9}' /proc/stat; }
     a=$(cpu_ticks); sleep 1; b=$(cpu_ticks)
-    use=$(awk -v a="$a" -v b="$b" 'BEGIN{split(a,x," ");split(b,y," ");d=y[2]-x[2];printf "%d", d>0 ? 100*(y[1]-x[1])/d : 0}')
+    use=$(awk -v a="$a" -v b="$b" 'BEGIN{split(a,x," ");split(b,y," ");d=y[2]-x[2];printf("%d", (d > 0) ? 100*(y[1]-x[1])/d : 0)}')
     log INFO "processor $use%"
     (( use <= 10#${CONF[CPU_ALERT_THRESHOLD]} )) || problem cpu "processor at $use%, above ${CONF[CPU_ALERT_THRESHOLD]}%"
 }

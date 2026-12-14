@@ -207,6 +207,8 @@ class Programs(unittest.TestCase):
         r = self.shell("# a comment\n; another\n" + calm + "PATH=/nowhere\nALERT_COOLDOWN=$(touch /tmp/never)\n")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("unknown setting 'PATH'", r.stderr)
+        self.assertRegex(r.stderr, r"processor \d+%")
+        self.assertRegex(r.stderr, r"memory \d+%")
         self.assertIn("ALERT_COOLDOWN should be a whole number", r.stderr)
         r = self.shell(calm + 'DISK_ALERT_THRESHOLD = 0\nPORT_TO_CHECK="1"')
         self.assertEqual(r.returncode, 1)
